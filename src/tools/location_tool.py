@@ -1,4 +1,10 @@
-﻿import requests
+try:
+    import truststore
+    truststore.inject_into_ssl()
+except Exception:
+    pass
+
+import requests
 
 
 USER_AGENT = {

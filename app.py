@@ -1,5 +1,7 @@
-﻿import asyncio
+import asyncio
 from pathlib import Path
+import re
+from html import escape
 
 import streamlit as st
 from streamlit_js_eval import get_geolocation
@@ -44,6 +46,223 @@ if "latitude" not in st.session_state:
 
 if "longitude" not in st.session_state:
     st.session_state.longitude = None
+
+
+def normalize_text(value: str) -> str:
+    value = str(value or "")
+    value = value.replace("->", " ")
+    value = re.sub(
+        r"^(main meal|side dish|drink|meal type|original item|replacement item|comment)\s*:\s*",
+        "",
+        value,
+        flags=re.IGNORECASE,
+    )
+    value = re.sub(r"\s+", " ", value.strip()).lower()
+    return value
+
+
+def split_label_and_value(line: str):
+    if ":" in line:
+        label, value = line.split(":", 1)
+        if label.strip().lower() in [
+            "main meal",
+            "side dish",
+            "drink",
+            "why it suits the weather",
+            "why it suits the region",
+        ]:
+            return label.strip(), value.strip()
+
+    return "", line.strip()
+
+
+def parse_diabetic_review(review_text: str):
+    prepared_text = re.sub(
+        r"\s*(Meal Type:|Original item:|Replacement item:|Comment:)",
+        r"\n\1",
+        str(review_text or ""),
+        flags=re.IGNORECASE,
+    )
+
+    changes = []
+    current_meal_type = ""
+    current_change = {}
+
+    def push_current_change():
+        nonlocal current_change
+
+        if (
+            current_change.get("meal_type")
+            and current_change.get("original")
+            and current_change.get("replacement")
+        ):
+            changes.append(
+                {
+                    "meal_type": current_change.get("meal_type", ""),
+                    "original": current_change.get("original", ""),
+                    "replacement": current_change.get("replacement", ""),
+                    "comment": current_change.get("comment", ""),
+                }
+            )
+
+        current_change = {}
+
+    for raw_line in prepared_text.splitlines():
+        line = raw_line.strip()
+
+        if not line:
+            continue
+
+        if line.lower().startswith("meal type:"):
+            push_current_change()
+            current_meal_type = line.split(":", 1)[1].strip().title()
+            continue
+
+        if line.lower().startswith("original item:"):
+            push_current_change()
+            current_change = {
+                "meal_type": current_meal_type,
+                "original": line.split(":", 1)[1].strip(),
+                "replacement": "",
+                "comment": "",
+            }
+            continue
+
+        if line.lower().startswith("replacement item:") and current_change:
+            current_change["replacement"] = line.split(":", 1)[1].strip()
+            continue
+
+        if line.lower().startswith("comment:") and current_change:
+            current_change["comment"] = line.split(":", 1)[1].strip()
+            continue
+
+    push_current_change()
+
+    return changes
+
+
+
+def get_change_for_line(line: str, changes: list, meal_type: str):
+    label, value = split_label_and_value(line)
+    clean_line = normalize_text(value)
+
+    if not clean_line:
+        return None
+
+    blocked_labels = [
+        "why it suits the weather",
+        "why it suits the region",
+    ]
+
+    if label.strip().lower() in blocked_labels:
+        return None
+
+    for change in changes:
+        if change["meal_type"].lower() != meal_type.lower():
+            continue
+
+        original = change["original"]
+        replacement = change["replacement"]
+
+        original_clean = normalize_text(original)
+        replacement_clean = normalize_text(replacement)
+
+        if not original_clean:
+            continue
+
+        if (
+            original_clean in [
+                "no change required",
+                "no unsafe ingredient identified",
+            ]
+            or replacement_clean == "no replacement required"
+        ):
+            continue
+
+        if (
+            original_clean == clean_line
+            or original_clean in clean_line
+        ):
+            return change
+
+    return None
+
+
+
+def render_meal_section(title: str, meal_text: str, changes: list, meal_type: str):
+    st.subheader(title)
+
+    pending_label = ""
+
+    for raw_line in str(meal_text or "").splitlines():
+        line = raw_line.strip()
+
+        if not line:
+            continue
+
+        label, value = split_label_and_value(line)
+
+        if label and not value:
+            pending_label = label
+            continue
+
+        if pending_label and not label:
+            label = pending_label
+            value = line
+            pending_label = ""
+
+        if not value:
+            value = line
+
+        match_line = f"{label}: {value}" if label else value
+
+        change = get_change_for_line(
+            line=match_line,
+            changes=changes,
+            meal_type=meal_type,
+        )
+
+        if change:
+            original = escape(change["original"])
+            replacement = escape(change["replacement"])
+            comment = escape(change.get("comment", ""))
+
+            if label:
+                html = (
+                    f"<p><b>{escape(label)}:</b> "
+                    f"<span style='color:#b00000;text-decoration:line-through;'>{original}</span>"
+                    f" &rarr; "
+                    f"<b><span style='color:#006b00;'>{replacement}</span></b>"
+                )
+            else:
+                html = (
+                    f"<p>"
+                    f"<span style='color:#b00000;text-decoration:line-through;'>{original}</span>"
+                    f" &rarr; "
+                    f"<b><span style='color:#006b00;'>{replacement}</span></b>"
+                )
+
+            if comment:
+                html += f"<br><small><b>Reason:</b> {comment}</small>"
+
+            html += "</p>"
+
+            st.markdown(
+                html,
+                unsafe_allow_html=True,
+            )
+
+        else:
+            if label:
+                st.markdown(
+                    f"**{label}:** {value}"
+                )
+            else:
+                st.write(value)
+
+    if pending_label:
+        st.markdown(f"**{pending_label}:**")
+
 
 
 def apply_validated_location(location):
@@ -269,6 +488,10 @@ if st.session_state.result:
 
     location = weather["location"]
 
+    diabetic_changes = parse_diabetic_review(
+        result.get("diabetic_review", "")
+    )
+
     st.subheader(
         "Detected / Selected Location"
     )
@@ -312,36 +535,26 @@ if st.session_state.result:
     )
 
     if weather["temperature"] >= 35:
-        st.error("🔥 Hot Weather Advisory")
+        st.error("Hot Weather Advisory")
 
     elif weather["temperature"] >= 25:
-        st.warning("☀️ Warm Weather Conditions")
+        st.warning("Warm Weather Conditions")
 
     else:
-        st.success("🌤️ Pleasant Weather Conditions")
+        st.success("Pleasant Weather Conditions")
 
-    st.subheader(
-        "🍽️ Noon Meal Suggestions"
+    render_meal_section(
+        "Noon Meal Suggestions",
+        result["noon_meals"],
+        diabetic_changes,
+        "Noon",
     )
 
-    st.write(
-        result["noon_meals"]
-    )
-
-    st.subheader(
-        "🌙 Night Meal Suggestions"
-    )
-
-    st.write(
-        result["night_meals"]
-    )
-
-    st.subheader(
-        "🩺 Diabetic Review"
-    )
-
-    st.write(
-        result["diabetic_review"]
+    render_meal_section(
+        "Night Meal Suggestions",
+        result["night_meals"],
+        diabetic_changes,
+        "Night",
     )
 
     document_path = result[
@@ -361,8 +574,3 @@ if st.session_state.result:
                 file_name=f"weather_meal_report_{location['city'].replace(' ','_')}.docx",
                 mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             )
-
-
-
-
-
